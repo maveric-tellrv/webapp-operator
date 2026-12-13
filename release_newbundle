@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+# Publish a new OLM Classic bundle and file-based catalog release.
+#
+# Run this from the root of the webapp-operator repository:
+#   ./release_newbundle --version v0.1.3
+#
+# Optional: update the OLM Classic CatalogSource after the catalog is pushed:
+#   ./release_newbundle --version v0.1.3 --deploy
+
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: release_newbundle --version vX.Y.Z [options]
+
+Required:
+  --version VERSION       Release tag, for example v0.1.3
+
+Options:
+  --deploy                Update the OLM Classic CatalogSource after publishing
+  --quay-namespace NAME   Quay namespace (default: rovyas)
+  --catalog-dir PATH      FBC directory (default: webapp-catalog)
+  --catalog-tag TAG       Catalog image tag (default: latest)
+  --channel NAME          OLM channel (default: alpha)
+  --help                  Show this help
+
+Environment overrides:
+  OPERATOR_NAME, QUAY_NAMESPACE, CATALOG_DIR, CATALOG_TAG, CHANNEL,
+  CATALOG_SOURCE, CATALOG_NAMESPACE
+EOF
+}
+
+fail() {
+  echo "error: $*" >&2
+  exit 1
+}
+
+VERSION_TAG=""
+DEPLOY=false
+OPERATOR_NAME="${OPERATOR_NAME:-webapp-operator}"
+QUAY_NAMESPACE="${QUAY_NAMESPACE:-rovyas}"
+CATALOG_DIR="${CATALOG_DIR:-webapp-catalog}"
+CATALOG_TAG="${CATALOG_TAG:-latest}"
+CHANNEL="${CHANNEL:-alpha}"
+CATALOG_SOURCE="${CATALOG_SOURCE:-webapp-operator-catalog}"
+CATALOG_NAMESPACE="${CATALOG_NAMESPACE:-openshift-marketplace}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --version)
+      [[ $# -ge 2 ]] || fail "--version requires a value"
+      VERSION_TAG="$2"
+      shift 2
+      ;;
+    --deploy)
+      DEPLOY=true
+      shift
+      ;;
+    --quay-namespace)
+      [[ $# -ge 2 ]] || fail "--quay-namespace requires a value"
+      QUAY_NAMESPACE="$2"
+      shift 2
+      ;;
+    --catalog-dir)
+      [[ $# -ge 2 ]] || fail "--catalog-dir requires a value"
+      CATALOG_DIR="$2"
+      shift 2
+      ;;
+    --catalog-tag)
+      [[ $# -ge 2 ]] || fail "--catalog-tag requires a value"
+      CATALOG_TAG="$2"
+      shift 2
+      ;;
+    --channel)
+      [[ $# -ge 2 ]] || fail "--channel requires a value"
+      CHANNEL="$2"
+      shift 2
+      ;;
+    --help|-h)
+      usage
+      exit 0
+      ;;
+    *)
+      fail "unknown option: $1"
+      ;;
+  esac
+done
+
+[[ -n "$VERSION_TAG" ]] || { usage >&2; exit 2; }
+[[ "$VERSION_TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] || \
+  fail "version must use vX.Y.Z format, for example v0.1.3"
+
+VERSION_TAG="v${VERSION_TAG#v}"
+OLM_VERSION="${VERSION_TAG#v}"
+CSV_NAME="${OPERATOR_NAME}.v${OLM_VERSION}"
+FBC_INDEX="${CATALOG_DIR}/index.yaml"
+CATALOG_DOCKERFILE="${CATALOG_DIR}.Dockerfile"
+MANAGER_IMG="quay.io/${QUAY_NAMESPACE}/${OPERATOR_NAME}:${VERSION_TAG}"
+BUNDLE_IMG="quay.io/${QUAY_NAMESPACE}/${OPERATOR_NAME}-bundle:${VERSION_TAG}"
+CATALOG_IMG="quay.io/${QUAY_NAMESPACE}/${OPERATOR_NAME}-catalog:${CATALOG_TAG}"
+
+for command in make podman opm yq go; do
+  command -v "$command" >/dev/null 2>&1 || fail "required command not found: $command"
+done
+
+[[ -f Makefile ]] || fail "run this script from the Operator project root (Makefile not found)"
+[[ -f Dockerfile.amd64 ]] || fail "Dockerfile.amd64 not found"
+[[ -f "$FBC_INDEX" ]] || fail "FBC index not found: $FBC_INDEX"
+[[ -f "$CATALOG_DOCKERFILE" ]] || fail "catalog Dockerfile not found: $CATALOG_DOCKERFILE"
+
+export OPERATOR_NAME CHANNEL CSV_NAME
+
+if yq -e 'select(.schema == "olm.bundle" and .name == strenv(CSV_NAME))' "$FBC_INDEX" >/dev/null; then
+  fail "$CSV_NAME is already in $FBC_INDEX; use a new version or restore the catalog before retrying"
+fi
+
+PREVIOUS_CSV="$(yq -r 'select(.schema == "olm.channel" and .package == strenv(OPERATOR_NAME) and .name == strenv(CHANNEL)) | .entries[0].name' "$FBC_INDEX")"
+[[ -n "$PREVIOUS_CSV" && "$PREVIOUS_CSV" != "null" ]] || \
+  fail "could not find a current bundle in channel '$CHANNEL'"
+export PREVIOUS_CSV
+
+echo "Releasing ${OPERATOR_NAME} ${VERSION_TAG}"
+echo "  manager: ${MANAGER_IMG}"
+echo "  bundle:  ${BUNDLE_IMG}"
+echo "  catalog: ${CATALOG_IMG}"
+echo "  upgrade: ${PREVIOUS_CSV} -> ${CSV_NAME}"
+
+echo "Generating manifests and validating Go code..."
+make generate manifests
+make fmt vet
+
+echo "Building AMD64 manager binary..."
+rm -f manager
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o manager cmd/main.go
+
+echo "Building and pushing manager image..."
+podman build --platform linux/amd64 -f Dockerfile.amd64 -t "$MANAGER_IMG" .
+podman push "$MANAGER_IMG"
+
+MANAGER_PLATFORM="$(podman image inspect "$MANAGER_IMG" --format '{{.Architecture}}/{{.Os}}')"
+[[ "$MANAGER_PLATFORM" == "amd64/linux" ]] || fail "expected amd64/linux manager image, got $MANAGER_PLATFORM"
+
+echo "Generating OLM bundle ${OLM_VERSION}..."
+make bundle \
+  IMG="$MANAGER_IMG" \
+  VERSION="$OLM_VERSION" \
+  CHANNELS="$CHANNEL" \
+  DEFAULT_CHANNEL="$CHANNEL"
+
+rg -q "name: ${CSV_NAME}$" bundle/manifests || \
+  fail "generated bundle does not contain CSV $CSV_NAME"
+
+echo "Building and pushing bundle image..."
+podman build --platform linux/amd64 -f bundle.Dockerfile -t "$BUNDLE_IMG" .
+podman push "$BUNDLE_IMG"
+
+BACKUP_INDEX="${FBC_INDEX}.${VERSION_TAG}.bak"
+TMP_BUNDLE="$(mktemp)"
+TMP_INDEX="$(mktemp)"
+cleanup() {
+  rm -f "$TMP_BUNDLE" "$TMP_INDEX"
+}
+trap cleanup EXIT
+
+echo "Adding the bundle to the FBC catalog..."
+cp "$FBC_INDEX" "$BACKUP_INDEX"
+opm render "$BUNDLE_IMG" --output yaml > "$TMP_BUNDLE"
+cat "$FBC_INDEX" "$TMP_BUNDLE" > "$TMP_INDEX"
+
+yq -i '
+  (select(.schema == "olm.channel" and .package == strenv(OPERATOR_NAME) and .name == strenv(CHANNEL)).entries) |=
+    ([{"name": strenv(CSV_NAME), "replaces": strenv(PREVIOUS_CSV)}] + map(select(.name != strenv(CSV_NAME))))
+' "$TMP_INDEX"
+
+mv "$TMP_INDEX" "$FBC_INDEX"
+TMP_INDEX="$(mktemp)"
+
+if ! opm validate "$CATALOG_DIR"; then
+  cp "$BACKUP_INDEX" "$FBC_INDEX"
+  fail "catalog validation failed; restored $FBC_INDEX from $BACKUP_INDEX"
+fi
+
+echo "Building and pushing updated catalog image..."
+podman build --platform linux/amd64 -f "$CATALOG_DOCKERFILE" -t "$CATALOG_IMG" .
+podman push "$CATALOG_IMG"
+
+if [[ "$DEPLOY" == true ]]; then
+  command -v oc >/dev/null 2>&1 || fail "--deploy requires the oc command"
+  echo "Updating CatalogSource ${CATALOG_NAMESPACE}/${CATALOG_SOURCE}..."
+  oc patch "catalogsource.operators.coreos.com/${CATALOG_SOURCE}" \
+    -n "$CATALOG_NAMESPACE" \
+    --type merge \
+    -p "{\"spec\":{\"image\":\"${CATALOG_IMG}\",\"updateStrategy\":{\"registryPoll\":{\"interval\":\"10m\"}}}}"
+else
+  echo
+  echo "Catalog published. To make OLM discover the release, run:"
+  echo "  oc patch catalogsource.operators.coreos.com/${CATALOG_SOURCE} -n ${CATALOG_NAMESPACE} --type merge -p '{\"spec\":{\"image\":\"${CATALOG_IMG}\",\"updateStrategy\":{\"registryPoll\":{\"interval\":\"10m\"}}}}'"
+fi
+
+echo
+echo "Release published successfully: ${CSV_NAME}"
