@@ -154,7 +154,9 @@ echo "Building and pushing bundle image..."
 podman build --platform linux/amd64 -f bundle.Dockerfile -t "$BUNDLE_IMG" .
 podman push "$BUNDLE_IMG"
 
-BACKUP_INDEX="${FBC_INDEX}.${VERSION_TAG}.bak"
+BACKUP_DIR="${CATALOG_BACKUP_DIR:-.release-backups}"
+mkdir -p "$BACKUP_DIR"
+BACKUP_INDEX="${BACKUP_DIR}/$(basename "$CATALOG_DIR")-index.${VERSION_TAG}.yaml"
 TMP_BUNDLE="$(mktemp)"
 TMP_RENDERED="$(mktemp)"
 TMP_INDEX="$(mktemp)"
@@ -184,6 +186,9 @@ if ! opm validate "$CATALOG_DIR"; then
   cp "$BACKUP_INDEX" "$FBC_INDEX"
   fail "catalog validation failed; restored $FBC_INDEX from $BACKUP_INDEX"
 fi
+
+echo "Making catalog content readable inside the catalog image..."
+chmod -R a+rX "$CATALOG_DIR"
 
 echo "Building and pushing updated catalog image..."
 podman build --platform linux/amd64 -f "$CATALOG_DOCKERFILE" -t "$CATALOG_IMG" .
